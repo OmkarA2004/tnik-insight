@@ -72,3 +72,11 @@ summary{font-weight:700;color:var(--accent-dark)}.steps{display:grid;gap:10px;li
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
 @page{size:landscape;margin:11mm}
 @media print{.topbar,.footer,.skip,.no-print{display:none!important}.report-only{display:block;margin-bottom:7px}body{background:white;font-size:10pt}.wrap{width:100%}.page-head{padding:0 0 7px}.page-head h1{font-size:25pt}.layout{display:block}.page-body{padding:0;min-height:0}.panel,.card{box-shadow:none;margin-bottom:8px;padding:8px}.panel h2{font-size:16pt}.table-wrap{overflow:visible;margin-top:6px}table{font-size:9pt;table-layout:fixed}td,th{padding:5px;min-width:0!important}td p,.badge,.row-source{font-size:8.5pt}tr,.next,.card,.molecule{break-inside:avoid}thead{display:table-header-group}.source-link{color:#0c4034}.molecule{height:105px;min-height:0}.molecule img{height:95px}.choices{display:none}}
+.dock-view { margin: 1.25rem 0; }
+.dock-view canvas { display: block; max-width: 100%; height: auto; border-radius: 14px; touch-action: none; cursor: grab; }
+.dock-view canvas:active { cursor: grabbing; }
+.dock-view figcaption { margin-top: .55rem; }
+.compare-table .molecule { min-width: 7rem; margin: 0; }
+.compare-table .molecule img { max-height: 135px; object-fit: contain; }
+.compare-table td { overflow-wrap: anywhere; }
+.compare-search { margin-bottom: 1rem; }

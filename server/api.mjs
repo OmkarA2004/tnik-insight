@@ -2,6 +2,7 @@ import {ResearchApiError, externalCompound} from "../public/api.js";
 
 export async function handleApi(request, _env, fetcher = fetch) {
   const {pathname, searchParams} = new URL(request.url);
+  if (pathname === "/api/docking") return Response.json({message: "Live docking requires the TNIK compute server."}, {status: 503});
   if (!["/api/compound", "/api/depiction"].includes(pathname)) return null;
 
   const headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"};

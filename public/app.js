@@ -1,17 +1,27 @@
 import {candidates, evidenceFor, nextStepFor, publications, sources, target} from "./data.js";
 import {lookupCompound} from "./api.js";
 import {studyResults} from "./results.js";
+import {drawDockingPose} from "./pose.js";
+import {archivedScores} from "./archive.js";
+import {projectPoses} from "./project-poses.js";
 
 const main = document.querySelector("#main");
 const header = document.querySelector("#topbar");
 const footer = document.querySelector("#footer");
 const live = document.querySelector("#live");
 const external = new Map();
+const dockingJobs = new Map();
+const dockingPolls = new Map();
+let compareIds = [];
+try {
+  const saved = JSON.parse(sessionStorage.getItem("tnik-compare") || "[]");
+  if (Array.isArray(saved)) compareIds = saved.filter(id => /^[1-9]\d{0,11}$/.test(id)).slice(0,4);
+} catch {}
 let searchSequence = 0;
 const navigation = [["home", "Overview"], ["explore", "Compound Explorer"], ["compare", "Compare"], ["research", "TNIK & IPF Research"]];
 const statusText = {
   supported: "Supported", partial: "Partial", missing: "No evidence found",
-  conflicting: "Conflicting", not_assessed: "Not assessed"
+  conflicting: "Conflicting", not_assessed: "Needs review"
 };
 const drawings = {
   flask: '<path d="M9 3h6m-5 0v7l-5 8a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-8V3M8 15h8"/>',
@@ -36,7 +46,7 @@ const badge = (label, tone = "") => `<span class="badge ${tone}">${safe(label)}<
 const evidenceBadge = status => badge(statusText[status] || statusText.not_assessed, Object.hasOwn(statusText, status) ? status : "not_assessed");
 const assetPath = path => typeof offlineAssets === "undefined" ? path : offlineAssets[path] || path;
 const brand = `<a class="brand" href="#home" aria-label="TNIK Insight overview"><img src="${assetPath("./assets/mark.svg")}" width="39" height="39" alt=""><span>TNIK <strong>Insight</strong></span></a>`;
-const byId = id => candidates.find(compound => compound.id === id);
+const byId = id => candidates.find(compound => compound.id === id || String(compound.cid) === id) || external.get(id);
 const profileLink = compound => `#compound/${compound.project ? compound.id : compound.cid}`;
 const literatureLink = compound => `https://europepmc.org/search?query=${encodeURIComponent(`"${compound.name}" AND (TNIK OR "pulmonary fibrosis")`)}`;
 const date = value => new Intl.DateTimeFormat("en-IN", {dateStyle:"medium", timeZone:"Asia/Kolkata"}).format(value ? new Date(value) : new Date());
@@ -143,6 +153,15 @@ function evidenceTable(rows) {
     <tbody>${rows.map(row => `<tr><th scope="row">${safe(row.label)}</th><td>${evidenceBadge(row.status)}</td><td>${safe(row.detail)}${row.source ? `<div class="row-source">${sourceLink(row.source)}</div>` : ""}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
+function evidenceSummary(rows) {
+  const findings = rows.filter(row => row.status !== "not_assessed");
+  const gaps = rows.filter(row => row.status === "not_assessed");
+  return `${findings.length ? evidenceTable(findings) : "<p>No findings are linked to this compound yet.</p>"}
+    ${gaps.length ? `<details><summary>Evidence still to review (${gaps.length})</summary>
+    <p>These questions are open for this compound.</p>
+    <ul class="steps">${gaps.map(row => `<li><strong>${safe(row.label)}</strong><p>${safe(row.detail)}</p>${sourceLink(row.source)}</li>`).join("")}</ul></details>` : ""}`;
+}
+
 function nextStep(compound, rows) {
   const inhibition = rows.find(row => row.key === "inhibition");
   if (inhibition?.status === "not_assessed") {
@@ -160,8 +179,168 @@ function reportDate() {
   return `<p class="report-only small">TNIK Insight · Preclinical research report · Generated ${safe(date())}</p>`;
 }
 
-function profile(compound) {
+function matchingDocking(compound) {
+  const result = dockingJobs.get(String(compound.cid))?.result;
+  return result?.compound.inchiKey === compound.inchiKey ? result : null;
+}
+
+function archiveScore(compound) {
+  const rows = archivedScores[compound.inchiKey] || [];
+  return rows.length ? rows.map(([id, score]) => `${score.toFixed(3)} (e-Drug3D ${id})`).join(", ") : "No matching archive entry";
+}
+
+const archiveSource = "https://github.com/OmkarA2004/TNIK-IPF/blob/main/06_docking/virtual_screen/TNIK_docking_results.csv";
+const poseSource = id => `https://github.com/OmkarA2004/TNIK-IPF/blob/23ac57494b1f9a9c159e2457ded9cf93e0f0ec0a/06_docking/virtual_screen/poses/drug_${id}_out.pdbqt`;
+
+function archivedPoseControls(compound) {
+  const rows = archivedScores[compound.inchiKey] || [];
+  if (!rows.length) return "";
+  return `<div class="stack">${rows.map(([id, score]) => `<div>
+    <div class="hero-actions no-print">${location.protocol === "file:" ? "" : `<button type="button" class="btn secondary" data-archive-pose="${id}" data-score="${score}">View archived 3D pose${rows.length > 1 ? ` (${id})` : ""}</button>`}
+    ${externalLink("Original pose file", poseSource(id))}</div>
+    <div data-archive-view role="region" aria-label="Archived docking pose"></div></div>`).join("")}</div>`;
+}
+
+async function showArchivedPose(button) {
+  const id = Number(button.dataset.archivePose);
+  if (!Number.isSafeInteger(id) || id < 1) return;
+  const region = button.parentElement.nextElementSibling;
+  if (region.querySelector("canvas")) {
+    region.querySelector("canvas").focus();
+    return;
+  }
+  button.disabled = true;
+  region.innerHTML = '<p role="status">Loading the saved pose…</p>';
+  try {
+    const response = await fetch(`/assets/archive-poses/${id % 64}.json`, {signal: AbortSignal.timeout(10000)});
+    if (!response.ok) throw new Error("Archive unavailable.");
+    const pose = (await response.json())[id];
+    if (!pose?.atoms?.length || !Number.isFinite(pose.score)) {
+      throw new Error("Archive record could not be verified.");
+    }
+    const differs = Math.abs(pose.score - Number(button.dataset.score)) > 0.001;
+    region.innerHTML = `<figure class="dock-view"><canvas width="640" height="365" tabindex="0" aria-label="Archived docking pose. Use arrow keys to rotate."></canvas>
+      <figcaption>Archived Vina pose, e-Drug3D ${id} · ${pose.score.toFixed(3)} kcal/mol from the pose file. Drag or use arrow keys to rotate.</figcaption></figure>
+      ${differs ? "<p class=\"small\">The pose file and screening table report slightly different scores. The viewer shows the score stored with these coordinates.</p>" : ""}`;
+    drawDockingPose(region.querySelector("canvas"), pose);
+  } catch {
+    region.innerHTML = '<p role="status">The saved viewer could not load. The original pose file is linked above.</p>';
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function profileEvidence(compound) {
   const rows = evidenceFor(compound);
+  const liveResult = matchingDocking(compound);
+  if (liveResult) {
+    rows[0] = {...rows[0], status:"supported", source:null,
+      detail:`Live Vina score: ${liveResult.score.toFixed(3)} kcal/mol. The modeled pose has ${liveResult.residues.length} nearby TNIK residues within 4 Å.`};
+  } else if (!compound.project) {
+    const archived = archivedScores[compound.inchiKey];
+    rows[0] = {...rows[0], status:archived?.length ? "supported" : "not_assessed",
+      detail:archived?.length ? "The screening archive contains a Vina score matched by InChIKey." : "Run live docking to generate a modeled TNIK pose.",
+      source:archived?.length ? {label:"Original screening table",url:archiveSource} : null};
+  }
+  return rows;
+}
+
+function liveDockingPanel(compound) {
+  const job = dockingJobs.get(String(compound.cid));
+  const result = matchingDocking(compound);
+  const waiting = ["queued", "running"].includes(job?.status);
+  const hasProjectPose = Boolean(projectPoses[compound.id]);
+  if (!result) {
+    const elapsed = job?.startedAt ? Math.max(0, Math.floor((Date.now() - job.startedAt) / 1000)) : null;
+    const duration = elapsed === null ? "" : ` Elapsed: ${Math.floor(elapsed / 60)}m ${elapsed % 60}s.`;
+    const status = job?.status === "queued" ? "Waiting for the previous docking job to finish."
+      : job?.status === "running" ? `${job.stage === "lookup" ? "Retrieving the selected PubChem structure." : "Preparing and docking this structure."}${duration} The docking search stops after 10 minutes.`
+      : hasProjectPose ? "Your saved project score and 3D pose are ready below. Run a fresh calculation if you need it."
+      : "Calculate a Vina score and model how this compound fits in the TNIK pocket.";
+    return `<h2>Live TNIK docking</h2><p role="status">${safe(job?.message || status)}</p>
+      ${hasProjectPose ? '<p><a class="source-link" href="#saved-project-pose" data-saved-pose>View saved 3D pose</a></p>' : ""}
+      ${location.protocol === "file:" ? '<p>Open the server version to run docking.</p>' : `<button class="btn ${hasProjectPose ? "secondary" : "primary"} no-print" type="button" data-run-docking="${compound.cid}" ${waiting ? "disabled" : ""}>${waiting ? "Docking in progress" : hasProjectPose ? "Run fresh docking" : "Run TNIK docking"}</button>`}`;
+  }
+  return `<div class="split"><h2>Live TNIK docking</h2>${badge("Computational", "computational")}</div>
+    ${details([["Best Vina score", value(result.score.toFixed(3), "kcal/mol")], ["Poses returned", value(result.scores.length)],
+      ["Nearby TNIK residues", value(result.residues.length)], ["Closest heavy-atom contact", value(result.closest.toFixed(3), "Å")],
+      ["Run settings", safe(`${result.engine} · 6RA7 · 22 Å box · exhaustiveness 32 · seed 42 · ${result.forceField} ligand geometry`)]])}
+    <figure class="dock-view"><canvas id="docked-pose" width="640" height="365" tabindex="0" aria-label="Docked ligand and nearby TNIK atoms. Use arrow keys to rotate."></canvas>
+    <figcaption>Top-ranked pose. Drag or use the arrow keys to rotate. Pale dots show TNIK heavy atoms within 4 Å of the ligand.</figcaption></figure>
+    <details data-dock-report><summary>Pose scores and nearby residues</summary>
+    <p>Scores in kcal/mol: ${result.scores.map(score => score.toFixed(3)).join(", ")}</p>
+    <p>${result.residues.map(([residue, distance]) => `${safe(residue)} (${distance.toFixed(2)} Å)`).join(", ") || "No residues within 4 Å."}</p></details>
+    <p class="no-print"><button type="button" class="btn secondary" data-download-pose="${compound.cid}">Download poses (.pdbqt)</button></p>`;
+}
+
+function refreshDocking(cid) {
+  if (location.hash.startsWith("#compare")) {
+    const table = document.querySelector("#comparison-table");
+    if (table) {
+      const opened = table.querySelector("[data-project-report]")?.open;
+      table.innerHTML = compared(compareIds);
+      const details = table.querySelector("[data-project-report]");
+      if (opened && details) details.open = true;
+    }
+    captureImageFailures();
+    return;
+  }
+  const profileId = location.hash.split("?")[0].split("/")[1];
+  const compound = byId(profileId);
+  const panel = document.querySelector("#live-docking");
+  if (!panel || String(compound?.cid) !== cid) return;
+  panel.innerHTML = liveDockingPanel(compound);
+  const canvas = panel.querySelector("canvas");
+  if (canvas) drawDockingPose(canvas, matchingDocking(compound));
+  const evidence = document.querySelector("#profile-evidence");
+  if (evidence) evidence.innerHTML = evidenceSummary(profileEvidence(compound));
+}
+
+async function trackDocking(cid, start = false) {
+  if (dockingPolls.has(cid) && !start) return;
+  const tracking = Symbol();
+  dockingPolls.set(cid, tracking);
+  if (start) {
+    dockingJobs.set(cid, {status: "queued"});
+    refreshDocking(cid);
+  }
+  try {
+    for (let attempt = 0; attempt < 800; attempt++) {
+      const params = new URLSearchParams({cid});
+      const compound = byId(cid);
+      if (compound?.inchiKey) params.set("inchiKey", compound.inchiKey);
+      const response = await fetch(`/api/docking?${params}`, {
+        method: start && attempt === 0 ? "POST" : "GET", signal: AbortSignal.timeout(12000),
+      });
+      if (dockingPolls.get(cid) !== tracking) return;
+      if (!start && [404, 503].includes(response.status)) {
+        if (["queued", "running"].includes(dockingJobs.get(cid)?.status)) {
+          dockingJobs.delete(cid);
+          refreshDocking(cid);
+        }
+        return;
+      }
+      const job = await response.json();
+      if (!response.ok) throw new Error(job.message || "Docking could not be started.");
+      dockingJobs.set(cid, job);
+      refreshDocking(cid);
+      if (["completed","failed"].includes(job.status)) return;
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+    throw new Error("This page stopped checking the job. Reopen the profile to check its status.");
+  } catch (error) {
+    if (dockingPolls.get(cid) === tracking && (start || ["queued", "running"].includes(dockingJobs.get(cid)?.status))) {
+      dockingJobs.set(cid, {status: "failed", message: "The site lost contact with the docking server. Reopen this profile to check whether the job is still running."});
+      if (error.name === "Error") dockingJobs.set(cid, {status: "failed", message: error.message});
+      refreshDocking(cid);
+    }
+  } finally {
+    if (dockingPolls.get(cid) === tracking) dockingPolls.delete(cid);
+  }
+}
+
+function profile(compound) {
+  const rows = profileEvidence(compound);
   const next = nextStep(compound, rows);
   const props = compound.properties || {};
   const idDetails = [
@@ -172,17 +351,24 @@ function profile(compound) {
   ];
   const observations = [...(compound.observations || [])].filter(item => item.label !== "Docked pose overlap with JWK");
   const docking = studyResults.docking[compound.id];
-  return `${heading(compound.project ? "Original project candidate" : "External compound · PubChem", compound.name, compound.description || "Chemical identity retrieved from PubChem. Compound-specific evidence awaits review.", printButton)}
+  return `${heading(compound.project ? "Original project candidate" : "External compound · PubChem", compound.name, compound.description || "Chemical identity retrieved from PubChem.", `<div class="hero-actions"><button class="btn primary no-print" type="button" data-compare-cid="${compound.cid}">Add to comparison</button>${printButton}</div>`)}
   <div class="wrap page-body">${reportDate()}<div class="layout">
     <div class="stack">
+      <section class="panel"><h2>Archived screening results</h2><p>${safe(archiveScore(compound))}</p>
+      ${archivedPoseControls(compound)}
+      <p class="small">Vina scores in kcal/mol, matched by InChIKey. ${externalLink("Original screening table", archiveSource)}</p></section>
+      ${!docking ? `<section class="panel" id="live-docking">${liveDockingPanel(compound)}</section>` : ""}
       <section class="panel next"><p class="kicker">Next evidence needed</p><h2>${safe(next.title)}</h2><p>${safe(next.detail)}</p>${compound.project ? "" : `<p>${externalLink("Search Europe PMC", literatureLink(compound))}</p>`}</section>
-      <section class="panel"><h2>Evidence Gap Detector</h2><p>Open the cited source to inspect a finding. “Not assessed” indicates a question awaiting review.</p>${evidenceTable(rows)}</section>
       ${docking ? `<section class="panel"><div class="split"><h2>Original docking results</h2>${badge("Computational", "computational")}</div><p>These values describe the modeled pose. Binding affinity and functional inhibition require their own evidence.</p>
         ${details(dockingFields.map(([label,key,digits]) => [label,dockingValue(docking,key,digits)]))}
         ${fileSource("docking")}
+        ${projectPoses[compound.id] ? `<figure class="dock-view" id="saved-project-pose"><canvas id="project-pose" width="640" height="365" tabindex="0" aria-label="Saved project docking pose. Use arrow keys to rotate."></canvas>
+          <figcaption>Saved Vina pose. Drag or use arrow keys to rotate. ${externalLink("Original pose file", projectPoses[compound.id].source)}</figcaption></figure>` : ""}
         ${observations.length ? `<ul class="steps">${observations.map(item => `<li><strong>${safe(item.label)}</strong><p>${safe(item.detail)}</p><small>${safe(item.source)}</small></li>`).join("")}</ul>` : ""}
         <p><a class="source-link" href="#research">Project provenance and sources</a></p></section>` : ""}
       ${poseInteractions(compound)}
+      ${docking ? `<section class="panel" id="live-docking">${liveDockingPanel(compound)}</section>` : ""}
+      <section class="panel"><h2>Research evidence</h2><div id="profile-evidence">${evidenceSummary(rows)}</div></section>
     </div>
     <aside class="stack"><section class="panel"><h2>Chemical identity</h2>${compoundImage(compound)}${details(idDetails)}
       ${compound.synonyms?.length ? `<details><summary>Synonyms</summary><p>${safe(compound.synonyms.slice(0, 20).join(" · "))}</p></details>` : ""}
@@ -194,24 +380,56 @@ function profile(compound) {
 
 function compared(selection) {
   const chosen = selection.map(byId).filter(Boolean);
-  const sets = chosen.map(compound => evidenceFor(compound));
-  const labels = evidenceFor(chosen[0]).map(row => row.label);
+  if (!chosen.length) return '<p>Add compounds from the Explorer to begin a comparison.</p>';
+  const sets = chosen.map(profileEvidence);
+  const labels = sets[0].map(row => row.label);
+  const project = chosen.filter(compound => studyResults.docking[compound.id]);
+  const liveFound = chosen.some(matchingDocking);
   return `<div class="table-wrap" tabindex="0" role="region" aria-label="Candidate comparison"><table class="compare-table">
     <thead><tr><th scope="col">Evidence category</th>${chosen.map(compound => `<th scope="col"><a class="source-link" href="${profileLink(compound)}">${safe(compound.name)}</a></th>`).join("")}</tr></thead>
-    <tbody><tr><th scope="row">Known pharmacology</th>${chosen.map(compound => `<td>${safe(compound.target)}<div class="row-source">${sourceLink(compound.labelSource)}</div></td>`).join("")}</tr>
-    ${dockingFields.map(([label,key,digits]) => `<tr><th scope="row">${label}</th>${chosen.map(compound => `<td>${dockingValue(studyResults.docking[compound.id],key,digits)}</td>`).join("")}</tr>`).join("")}
-    ${labels.map((label, i) => `<tr><th scope="row">${safe(label)}</th>${sets.map(rows => `<td>${evidenceBadge(rows[i].status)}<p>${safe(rows[i].detail)}</p>${rows[i].source ? `<div class="row-source">${sourceLink(rows[i].source)}</div>` : ""}</td>`).join("")}</tr>`).join("")}
+    <tbody><tr><th scope="row">2D structure</th>${chosen.map(compound => `<td>${compoundImage(compound)}</td>`).join("")}</tr>
+    <tr><th scope="row">Archived score (kcal/mol)</th>${chosen.map(compound => `<td>${safe(archiveScore(compound))}${archivedScores[compound.inchiKey]?.length ? `<div class="row-source"><a class="source-link" href="${profileLink(compound)}">Open saved 3D pose</a></div>` : ""}</td>`).join("")}</tr>
+    <tr><th scope="row">Live docking (kcal/mol)</th>${chosen.map(compound => `<td>${compareDocking(compound)}</td>`).join("")}</tr>
+    ${liveFound ? [["Nearby TNIK residues in live pose (within 4 Å)", result => result.residues.length],
+       ["Closest heavy-atom contact in live pose (Å)", result => result.closest.toFixed(3)]].map(([label, get]) =>
+      `<tr><th scope="row">${label}</th>${chosen.map(compound => {const result = matchingDocking(compound); return `<td>${result ? value(get(result)) : "Requires a completed live run"}</td>`;}).join("")}</tr>`
+    ).join("") : ""}
+    <tr><th scope="row">PubChem CID</th>${chosen.map(compound => `<td>${externalLink(compound.cid, `https://pubchem.ncbi.nlm.nih.gov/compound/${compound.cid}`)}</td>`).join("")}</tr>
+    <tr><th scope="row">Molecular weight</th>${chosen.map(compound => `<td>${value(compound.weight, "g/mol")}</td>`).join("")}</tr>
+    ${[["Formula", item => item.formula],["InChIKey", item => item.inchiKey],["XLogP", item => item.properties?.xlogp],["Polar surface area (Å²)", item => item.properties?.tpsa],["Rotatable bonds", item => item.properties?.rotatableBonds]].map(([label, get]) =>
+      `<tr><th scope="row">${label}</th>${chosen.map(compound => `<td>${value(get(compound))}</td>`).join("")}</tr>`).join("")}
+    ${chosen.some(compound => compound.target) ? `<tr><th scope="row">Known pharmacology</th>${chosen.map(compound => `<td>${value(compound.target || "No curated entry")}<div class="row-source">${sourceLink(compound.labelSource)}</div></td>`).join("")}</tr>` : ""}
+    ${labels.map((label, i) => sets.some(rows => rows[i].status !== "not_assessed") ? `<tr><th scope="row">${safe(label)}</th>${sets.map(rows => rows[i].status === "not_assessed" ? "<td>—</td>" : `<td>${evidenceBadge(rows[i].status)}<p>${safe(rows[i].detail)}</p>${rows[i].source ? `<div class="row-source">${sourceLink(rows[i].source)}</div>` : ""}</td>`).join("")}</tr>` : "").join("")}
+    <tr><th scope="row">Evidence still to review</th>${sets.map(rows => `<td>${safe(rows.filter(row => row.status === "not_assessed").map(row => row.label).join(", ") || "—")}</td>`).join("")}</tr>
     <tr class="next-row"><th scope="row">Next evidence needed</th>${chosen.map((compound, i) => {
       const step = nextStep(compound, sets[i]);
       return `<td><strong>${safe(step.title)}</strong><p>${safe(step.detail)}</p></td>`;
-    }).join("")}</tr></tbody></table></div>`;
+    }).join("")}</tr></tbody></table></div>
+    ${project.length ? `<details class="project-compare" data-project-report><summary>Original project measurements (${project.length} selected)</summary>
+    <p class="small">These measurements come from the detailed four-compound study.</p>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Measurement</th>${project.map(compound => `<th scope="col">${safe(compound.name)}</th>`).join("")}</tr></thead>
+    <tbody>${dockingFields.map(([label,key,digits]) => `<tr><th scope="row">${label}</th>${project.map(compound => `<td>${dockingValue(studyResults.docking[compound.id],key,digits)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>${fileSource("docking")}</details>` : ""}`;
+}
+
+function compareDocking(compound) {
+  const job = dockingJobs.get(String(compound.cid));
+  const result = matchingDocking(compound);
+  if (result) return `<strong>${result.score.toFixed(3)}</strong><div class="row-source">${safe(result.engine)} · TNIK 6RA7${job?.reused ? " · Saved run" : ""}</div>
+    <a class="source-link" href="${profileLink(compound)}">Inspect live pose</a>`;
+  if (job?.status === "running") {
+    const elapsed = Math.max(0, Math.floor((Date.now() - (job.startedAt || Date.now())) / 1000));
+    return `Running · ${Math.floor(elapsed / 60)}m ${elapsed % 60}s elapsed`;
+  }
+  if (job?.status === "queued") return "Queued";
+  const status = job?.status === "failed" ? safe(job.message || "Docking failed.") : "No live run";
+  return `${status}${location.protocol === "file:" ? "" : `<div class="row-source no-print"><button type="button" class="btn secondary" data-run-docking="${compound.cid}">${job?.status === "failed" ? "Retry" : "Run docking"}</button></div>`}`;
 }
 
 function comparison(selection) {
-  return `${heading("Candidate comparison", "Compare research candidates", "Compare evidence and next steps for two to four compounds from the original project.", printButton)}
-    <div class="wrap page-body">${reportDate()}<section class="panel"><fieldset class="choices no-print"><legend>Select candidates</legend>
-    ${candidates.map(item => `<label class="choice"><input type="checkbox" value="${item.id}" ${selection.includes(item.id) ? "checked" : ""}>${safe(item.name)}</label>`).join("")}</fieldset>
-    <div id="comparison-table">${compared(selection)}</div>${fileSource("docking")}<p class="small">Each finding applies to its own assay, model, or study. Docking scores and contact counts describe modeled poses.</p></section></div>`;
+  return `${heading("Candidate comparison", "Compare research candidates", "Choose up to four compounds. Archived scores are available immediately for matches. Start fresh runs here and keep using the site while they finish.", printButton)}
+    <div class="wrap page-body">${reportDate()}<section class="panel"><div class="no-print compare-search">${searchForm() }<p><a class="source-link" href="#compare?ids=${candidates.slice(0,2).map(item => item.cid).join(",")}">Load original project example</a></p></div>
+    <ul class="choices no-print" aria-label="Selected compounds">${selection.map(id => byId(id)).filter(Boolean).map(item => `<li class="choice">${safe(item.name)} <button type="button" class="btn text" data-remove-cid="${item.cid}" aria-label="Remove ${safe(item.name)}">Remove</button></li>`).join("")}</ul>
+    <div id="comparison-table">${compared(selection)}</div>${fileSource("docking")}<p class="small">Live jobs use TNIK 6RA7, Vina scoring, a 22 Å box, exhaustiveness 32 and seed 42. Archived scores use InChIKey matching. ${externalLink("Original screening table", archiveSource)}</p></section></div>`;
 }
 
 function projectResults() {
@@ -305,9 +523,15 @@ async function runSearch(query, type) {
   }
 }
 
-function selectionFor(params) {
-  const selection = [...new Set((params.get("ids") || "").split(","))].filter(byId);
-  return selection.length >= 2 ? selection : [candidates[0].id, candidates[1].id];
+function setComparison(ids, navigate = true) {
+  compareIds = [...new Set(ids.map(id => String(byId(id)?.cid || id)))]
+    .filter(id => /^[1-9]\d{0,11}$/.test(id)).slice(0,4);
+  try { sessionStorage.setItem("tnik-compare", JSON.stringify(compareIds)); } catch {}
+  if (navigate) {
+    const hash = `#compare?ids=${compareIds.join(",")}`;
+    if (location.hash === hash) void route(false);
+    else location.hash = hash;
+  }
 }
 
 function captureImageFailures() {
@@ -340,11 +564,30 @@ async function route(moveFocus = true) {
     }
     main.innerHTML = compound ? profile(compound) : `${heading("Compound Explorer", "Compound not found", "Choose a compound from the Explorer.")}<div class="wrap page-body"><a class="btn secondary" href="#explore">Return to Explorer</a></div>`;
     captureImageFailures();
+    if (compound) {
+      const canvas = main.querySelector("#docked-pose");
+      if (canvas) drawDockingPose(canvas, matchingDocking(compound));
+      const savedPose = main.querySelector("#project-pose");
+      if (savedPose) drawDockingPose(savedPose, projectPoses[compound.id]);
+      if (location.protocol !== "file:") void trackDocking(String(compound.cid));
+    }
   } else if (page === "explore") {
     main.innerHTML = explorer();
     if (params.get("q")) void runSearch(params.get("q"), params.get("type") || "auto");
   } else if (page === "compare") {
-    main.innerHTML = comparison(selectionFor(params));
+    if (params.has("ids")) setComparison(params.get("ids").split(","), false);
+    const missing = compareIds.filter(id => !byId(id));
+    if (missing.length) {
+      main.innerHTML = heading("Candidate comparison", "Loading comparison", "Retrieving selected compounds from PubChem.");
+      await Promise.allSettled(missing.map(async id => {
+        external.set(id, externalProfile(await lookupCompound(id, "cid")));
+      }));
+      if (current !== searchSequence) return;
+    }
+    main.innerHTML = comparison(compareIds);
+    if (missing.some(id => !byId(id))) document.querySelector("#comparison-table").insertAdjacentHTML("beforebegin", '<p role="status">Some selected compounds could not be retrieved. Reopen the comparison to retry.</p>');
+    captureImageFailures();
+    if (location.protocol !== "file:") compareIds.forEach(id => void trackDocking(id));
   } else if (page === "research") {
     main.innerHTML = research();
   } else {
@@ -368,7 +611,7 @@ document.addEventListener("submit", event => {
   const match = localMatch(query, type);
   if (match) {
     location.hash = profileLink(match);
-  } else if (form.dataset.hero === "true") {
+  } else if (form.dataset.hero === "true" || !main.querySelector("#search-result")) {
     location.hash = `#explore?${new URLSearchParams({q:query, type})}`;
   } else {
     history.replaceState(null, "", `#explore?${new URLSearchParams({q:query, type})}`);
@@ -376,21 +619,47 @@ document.addEventListener("submit", event => {
   }
 });
 
-document.addEventListener("change", event => {
-  if (!event.target.matches(".choices input")) return;
-  const selected = [...main.querySelectorAll(".choices input:checked")].map(input => input.value);
-  if (selected.length < 2) {
-    event.target.checked = true;
-    live.textContent = "Select at least two compounds.";
+document.addEventListener("click", event => {
+  const archivePose = event.target.closest("[data-archive-pose]");
+  if (archivePose) { void showArchivedPose(archivePose); return; }
+  if (event.target.closest("[data-saved-pose]")) {
+    event.preventDefault();
+    main.querySelector("#saved-project-pose")?.scrollIntoView();
     return;
   }
-  history.replaceState(null, "", `#compare?${new URLSearchParams({ids:selected.join(",")})}`);
-  document.querySelector("#comparison-table").innerHTML = compared(selected);
-  live.textContent = `Comparing ${selected.length} compounds.`;
-});
-
-document.addEventListener("click", event => {
-  if (event.target.closest("[data-print]")) window.print();
+  if (event.target.closest("[data-print]")) {
+    const closed = [...main.querySelectorAll("[data-dock-report]:not([open]), [data-project-report]:not([open])")];
+    closed.forEach(item => { item.open = true; });
+    window.print();
+    closed.forEach(item => { item.open = false; });
+  }
+  const add = event.target.closest("[data-compare-cid]");
+  if (add) {
+    const id = add.dataset.compareCid;
+    if (compareIds.length === 4 && !compareIds.includes(id)) {
+      add.insertAdjacentHTML("afterend", '<a class="btn text" href="#compare">Comparison full · remove a compound</a>');
+      add.disabled = true;
+    } else setComparison([...compareIds, id]);
+    return;
+  }
+  const remove = event.target.closest("[data-remove-cid]");
+  if (remove) { setComparison(compareIds.filter(id => id !== remove.dataset.removeCid)); return; }
+  const dock = event.target.closest("[data-run-docking]");
+  if (dock) { void trackDocking(dock.dataset.runDocking, true); return; }
+  const download = event.target.closest("[data-download-pose]");
+  if (download) {
+    const cid = download.dataset.downloadPose;
+    const result = dockingJobs.get(cid)?.result;
+    if (result) {
+      const url = URL.createObjectURL(new Blob([result.pdbqt], {type:"text/plain"}));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `TNIK-6RA7-CID-${cid}.pdbqt`;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    return;
+  }
   const menu = event.target.closest("[data-menu]");
   if (!menu) return;
   const open = header.querySelector("#navigation").classList.toggle("open");

@@ -49,13 +49,13 @@ await writeFile(resolve(root, "dist/server/index.js"), worker);
 
 if (process.argv[2]) {
   const inlineAssets = Object.fromEntries(Object.entries(assets)
-    .filter(([file]) => file.startsWith("/assets/"))
+    .filter(([file]) => file.startsWith("/assets/") && !file.startsWith("/assets/archive-poses/"))
     .map(([file, asset]) => ["." + file, "data:" + asset.type + ";base64," + asset.bytes]));
   const css = (await read("public/styles.css")).replace(/url\("\.\/assets\/[^"]+"\)/g, match => {
     const asset = inlineAssets[match.slice(5, -2)];
     return asset ? 'url("' + asset + '")' : "none";
   });
-  const scripts = [api, await read("public/results.js"), await read("public/data.js"), await read("public/app.js")]
+  const scripts = [api, await read("public/results.js"), await read("public/data.js"), await read("public/pose.js"), await read("public/archive.js"), await read("public/project-poses.js"), await read("public/app.js")]
     .map(code => removeExports(removeImports(code))).join("\n");
   const html = (await read("public/index.html"))
     .replace('href="/assets/mark.svg"', 'href="' + inlineAssets["./assets/mark.svg"] + '"')
