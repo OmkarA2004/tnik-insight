@@ -3,3 +3,5 @@ __pycache__/
 .venv/
 model/artifacts/
 server/.docking-cache/
+
+.DS_Store

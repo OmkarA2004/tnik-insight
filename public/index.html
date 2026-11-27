@@ -1,3 +1,4 @@
+
 <!doctype html>
 <html lang="en">
 <head>
@@ -7,6 +8,16 @@
   <meta name="description" content="Compare computational and experimental evidence for TNIK compound prioritization in pulmonary fibrosis research.">
   <title>TNIK Insight | Pulmonary Fibrosis Research</title>
   <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
+  <script>
+    (() => {
+      let theme = "light";
+      try {
+        const saved = localStorage.getItem("tnik-theme");
+        if (saved === "dark" || saved === "light") theme = saved;
+      } catch {}
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -17,6 +28,71 @@
   <footer class="footer" id="footer"></footer>
   <div id="live" class="sr-only" role="status" aria-live="polite"></div>
   <noscript><p>Enable JavaScript to use the compound explorer.</p></noscript>
+
+  <script>
+    (() => {
+      const icon = (isDark) => isDark
+        ? '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>'
+        : '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5 8.5 8.5 0 1 0 20.5 14.2Z"/></svg>';
+
+      function setupThemeButton() {
+        const header = document.getElementById("topbar");
+        if (!header) return;
+
+        let button = header.querySelector("[data-theme-toggle]");
+
+        if (!button) {
+          button = document.createElement("button");
+          button.type = "button";
+          button.className = "icon-btn theme-toggle";
+          button.setAttribute("data-theme-toggle", "");
+          button.setAttribute("aria-label", "Switch to dark mode");
+          button.setAttribute("title", "Switch to dark mode");
+
+          const topLink = header.querySelector(".top-link");
+          if (topLink) {
+            topLink.insertAdjacentElement("afterend", button);
+          } else {
+            const inner = header.querySelector(".top-inner");
+            if (inner) inner.appendChild(button);
+            else header.appendChild(button);
+          }
+
+          button.addEventListener("click", () => {
+            const current = document.documentElement.dataset.theme || "light";
+            const next = current === "dark" ? "light" : "dark";
+
+            document.documentElement.dataset.theme = next;
+
+            try {
+              localStorage.setItem("tnik-theme", next);
+            } catch {}
+
+            document.querySelector('meta[name="theme-color"]')
+              ?.setAttribute("content", next === "dark" ? "#111a1b" : "#f5f8f7");
+
+            updateButton();
+          });
+        }
+
+        function updateButton() {
+          const dark = document.documentElement.dataset.theme === "dark";
+          button.innerHTML = icon(dark);
+          button.setAttribute("aria-label", `Switch to ${dark ? "light" : "dark"} mode`);
+          button.setAttribute("title", `Switch to ${dark ? "light" : "dark"} mode`);
+        }
+
+        updateButton();
+      }
+
+      const observer = new MutationObserver(setupThemeButton);
+      observer.observe(document.getElementById("topbar"), {
+        childList: true,
+        subtree: false
+      });
+
+      setupThemeButton();
+    })();
+  </script>
 </body>
 </html>
-

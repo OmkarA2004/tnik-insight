@@ -1,0 +1,8 @@
+.git
+.DS_Store
+.openai
+node_modules
+dist
+__pycache__
+.venv
+server/.docking-cache

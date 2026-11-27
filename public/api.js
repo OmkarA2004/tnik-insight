@@ -173,3 +173,16 @@ export function lookupCompound(query, type = "auto") {
 }
 
 
+
+export function lookupEvidence(compound) {
+  const name = textQuery(compound?.name, 100);
+  const inchiKey = textQuery(compound?.inchiKey, 27);
+
+  return viaBackend(
+    "evidence",
+    {name, inchikey: inchiKey},
+    () => Promise.reject(
+      new ResearchApiError("Live evidence lookup requires the TNIK Insight server.", 501)
+    )
+  );
+}

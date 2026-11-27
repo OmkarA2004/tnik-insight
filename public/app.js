@@ -1,5 +1,5 @@
 import {candidates, evidenceFor, nextStepFor, publications, sources, target} from "./data.js";
-import {lookupCompound} from "./api.js";
+import {lookupCompound, lookupEvidence} from "./api.js";
 import {studyResults} from "./results.js";
 import {drawDockingPose} from "./pose.js";
 import {archivedScores} from "./archive.js";
@@ -230,8 +230,131 @@ async function showArchivedPose(button) {
   }
 }
 
+
+const liveEvidence = new Map();
+const liveEvidencePending = new Map();
+
+function literatureSummary(literature = {}, bioactivity = {}) {
+  function assaySummary(data) {
+    if (!data || data.status === "not_assessed") {
+      return `<h3>Live ChEMBL assay measurements</h3>
+        <p>ChEMBL lookup unavailable. TNIK bioactivity remains unassessed.</p>`;
+    }
+
+    const records = data.records || [];
+
+    if (!records.length) {
+      return `<h3>Live ChEMBL assay measurements</h3>
+        <p>No exact-identity TNIK activity records were returned by this lookup. This does not establish absence of biological activity.</p>`;
+    }
+
+    return `<h3>Live ChEMBL assay measurements</h3>
+      <p>${records.length} exact-identity TNIK activity record(s) returned.</p>
+      <ul class="steps">${records.map(record => {
+        const description = String(record.assayDescription || "");
+        const kinobeads = /kinobeads/i.test(description);
+        const directBinding = /binding constant.*TNIK kinase domain/i.test(description);
+
+        const assayLabel = kinobeads
+          ? "Kinobeads cell-lysate profiling assay"
+          : directBinding
+            ? "TNIK kinase-domain binding assay"
+            : record.endpointContext || "Assay type not classified";
+
+        return `<li>
+          <strong>${safe(assayLabel)}</strong>
+          <p><strong>Endpoint:</strong> ${safe(record.endpoint || "Not reported")}</p>
+          <p><strong>Measured value:</strong> ${safe(record.value || "Not reported")} ${safe(record.units || "")}</p>
+          <p><strong>Assay type:</strong> ${safe(record.assayType || "Not reported")}</p>
+          <p><strong>Assay description:</strong> ${safe(description || "Not provided")}</p>
+          <p><strong>Assay ID:</strong> ${safe(record.assayId || "Not reported")}</p>
+          <a class="source-link" href="${safe(record.url)}" target="_blank" rel="noopener noreferrer">Open ChEMBL assay record</a>
+        </li>`;
+      }).join("")}</ul>
+      <p class="small">Binding measurements do not by themselves establish functional TNIK inhibition or a TNIK-dependent antifibrotic effect. Different assay formats should be interpreted separately.</p>`;
+  }
+
+  function group(title, result, explanation) {
+    if (!result || result.status === "not_assessed") {
+      return `<h3>${title}</h3><p>Search unavailable. This category remains unassessed.</p>`;
+    }
+
+    const papers = result.papers || [];
+
+    if (!papers.length) {
+      return `<h3>${title}</h3><p>No matching publications were returned. This does not establish that no studies exist.</p>`;
+    }
+
+    return `<h3>${title}</h3>
+      <p>${safe(result.hitCount ?? papers.length)} search results reported; showing ${papers.length}.</p>
+      <p class="small">${explanation}</p>
+      <ul class="steps">${papers.map(paper => `
+        <li>
+          <strong>${safe(paper.title)}</strong>
+          <p>${safe([paper.authors, paper.journal, paper.year].filter(Boolean).join(" · "))}</p>
+          <p class="small">Search match only — manual review is required to determine whether this publication provides direct experimental evidence.</p>
+          ${paper.abstract ? `<p>${safe(paper.abstract)}</p>` : ""}
+          <a class="source-link" href="${safe(paper.url)}" target="_blank" rel="noopener noreferrer">Open publication</a>
+        </li>`).join("")}</ul>`;
+  }
+
+  return `<div class="live-literature">
+    ${assaySummary(bioactivity)}
+    <h3>Live literature search</h3>
+    ${group(
+      "Compound + TNIK publications",
+      literature.tnik,
+      "The compound name and TNIK search terms matched. This does not automatically establish that the compound was tested against TNIK."
+    )}
+    ${group(
+      "Compound + pulmonary fibrosis publications",
+      literature.fibrosis,
+      "The compound name and pulmonary-fibrosis search terms matched. Manual review is needed to establish the experimental relationship."
+    )}
+    <p class="small">Literature search results are leads for scientific review, not proof of TNIK inhibition, TNIK-dependent antifibrotic activity, or clinical efficacy.</p>
+  </div>`;
+}
+async function loadLiveEvidence(compound) {
+  const key = String(compound.cid);
+
+  if (liveEvidence.has(key)) return liveEvidence.get(key);
+  if (liveEvidencePending.has(key)) return liveEvidencePending.get(key);
+
+  const task = lookupEvidence(compound).catch(error => ({
+    bioactivity: {status: "not_assessed", records: []},
+    literature: {
+      tnik: {status: "not_assessed", papers: [], error: error.message},
+      fibrosis: {status: "not_assessed", papers: [], error: error.message}
+    }
+  })).then(result => {
+    liveEvidence.set(key, result);
+
+    const activePath = location.hash.split("?")[0];
+    const activeId = activePath.split("/")[1];
+
+    if (activeId === key) {
+      const evidence = document.querySelector("#profile-evidence");
+      if (evidence) evidence.innerHTML = evidenceSummary(profileEvidence(compound));
+
+      const literature = document.querySelector("#live-literature");
+      if (literature) literature.innerHTML = literatureSummary(result.literature, result.bioactivity);
+    } else if (location.hash.startsWith("#compare") && compareIds.includes(key)) {
+      const table = document.querySelector("#comparison-table");
+      if (table) {
+        table.innerHTML = compared(compareIds);
+        captureImageFailures();
+      }
+    }
+
+    return result;
+  }).finally(() => liveEvidencePending.delete(key));
+
+  liveEvidencePending.set(key, task);
+  return task;
+}
+
 function profileEvidence(compound) {
-  const rows = evidenceFor(compound);
+  const rows = evidenceFor(compound, liveEvidence.get(String(compound.cid)) || {});
   const liveResult = matchingDocking(compound);
   if (liveResult) {
     rows[0] = {...rows[0], status:"supported", source:null,
@@ -368,7 +491,7 @@ function profile(compound) {
         <p><a class="source-link" href="#research">Project provenance and sources</a></p></section>` : ""}
       ${poseInteractions(compound)}
       ${docking ? `<section class="panel" id="live-docking">${liveDockingPanel(compound)}</section>` : ""}
-      <section class="panel"><h2>Research evidence</h2><div id="profile-evidence">${evidenceSummary(rows)}</div></section>
+      <section class="panel"><h2>Research evidence</h2><div id="profile-evidence">${evidenceSummary(rows)}</div><div id="live-literature"><p>Live literature results will appear here when available.</p></div></section>
     </div>
     <aside class="stack"><section class="panel"><h2>Chemical identity</h2>${compoundImage(compound)}${details(idDetails)}
       ${compound.synonyms?.length ? `<details><summary>Synonyms</summary><p>${safe(compound.synonyms.slice(0, 20).join(" · "))}</p></details>` : ""}
@@ -569,7 +692,10 @@ async function route(moveFocus = true) {
       if (canvas) drawDockingPose(canvas, matchingDocking(compound));
       const savedPose = main.querySelector("#project-pose");
       if (savedPose) drawDockingPose(savedPose, projectPoses[compound.id]);
-      if (location.protocol !== "file:") void trackDocking(String(compound.cid));
+      if (location.protocol !== "file:") {
+        void trackDocking(String(compound.cid));
+        void loadLiveEvidence(compound);
+      }
     }
   } else if (page === "explore") {
     main.innerHTML = explorer();
@@ -587,7 +713,13 @@ async function route(moveFocus = true) {
     main.innerHTML = comparison(compareIds);
     if (missing.some(id => !byId(id))) document.querySelector("#comparison-table").insertAdjacentHTML("beforebegin", '<p role="status">Some selected compounds could not be retrieved. Reopen the comparison to retry.</p>');
     captureImageFailures();
-    if (location.protocol !== "file:") compareIds.forEach(id => void trackDocking(id));
+    if (location.protocol !== "file:") {
+      compareIds.forEach(id => {
+        void trackDocking(id);
+        const compound = byId(id);
+        if (compound) void loadLiveEvidence(compound);
+      });
+    }
   } else if (page === "research") {
     main.innerHTML = research();
   } else {
